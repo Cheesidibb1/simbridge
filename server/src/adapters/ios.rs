@@ -385,22 +385,69 @@ impl SimulatorAdapter for IosSimulatorAdapter {
     }
 
     async fn get_clipboard(&mut self) -> Result<String, AdapterError> {
-        // TODO: Implement clipboard reading
-        Ok(String::new())
+        if self.is_physical_device {
+            return Err(AdapterError::NotSupported);
+        }
+        self.run_simctl_command(&["pbpaste"])
     }
 
-    async fn set_clipboard(&mut self, _content: &str) -> Result<(), AdapterError> {
-        // TODO: Implement clipboard writing
-        Ok(())
+    async fn set_clipboard(&mut self, content: &str) -> Result<(), AdapterError> {
+        use std::io::Write;
+        use std::process::Stdio;
+        if self.is_physical_device {
+            return Err(AdapterError::NotSupported);
+        }
+        let mut child = Command::new("xcrun")
+            .args(["simctl", "pbcopy", &self.device_id])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| AdapterError::CommandFailed(format!("simctl pbcopy failed: {}", e)))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(content.as_bytes())
+                .map_err(|e| AdapterError::CommandFailed(e.to_string()))?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| AdapterError::CommandFailed(e.to_string()))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(AdapterError::CommandFailed(format!(
+                "simctl pbcopy failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )))
+        }
     }
 
     async fn transfer_file(
         &mut self,
-        _direction: TransferDirection,
-        _path: &Path,
+        direction: TransferDirection,
+        path: &Path,
     ) -> Result<Vec<u8>, AdapterError> {
-        // TODO: Implement file transfer
-        Ok(vec![])
+        if self.is_physical_device || matches!(direction, TransferDirection::Download) {
+            return Err(AdapterError::NotSupported);
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(
+            ext.as_str(),
+            "jpg" | "jpeg" | "png" | "gif" | "heic" | "heif" | "webp" | "bmp" | "tiff" | "mp4"
+                | "mov" | "m4v" | "vcf"
+        ) {
+            return Err(AdapterError::InvalidParameter(
+                "The iOS Simulator only accepts photos, videos and contacts (.vcf)".into(),
+            ));
+        }
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| AdapterError::InvalidParameter("Invalid path".into()))?;
+        self.run_simctl_command(&["addmedia", path_str])?;
+        Ok(Vec::new())
     }
 
     async fn restart(&mut self) -> Result<(), AdapterError> {

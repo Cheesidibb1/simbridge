@@ -163,6 +163,50 @@ pub fn resolve_adb_path() -> String {
     "adb".to_string()
 }
 
+/// Quote a string for the device's POSIX shell.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Where an uploaded file lands on the device, chosen by extension.
+fn device_dir_for(file_name: &str) -> &'static str {
+    let ext = file_name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "heif" | "bmp" => "/sdcard/Pictures",
+        "mp4" | "mov" | "mkv" | "webm" | "3gp" => "/sdcard/Movies",
+        "mp3" | "m4a" | "wav" | "ogg" | "flac" | "aac" => "/sdcard/Music",
+        _ => "/sdcard/Download",
+    }
+}
+
+fn uuid_like_suffix() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos().to_string())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn quotes_single_quotes() {
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote("$(rm -rf /)"), "'$(rm -rf /)'");
+    }
+
+    #[test]
+    fn picks_dir_by_extension() {
+        assert_eq!(device_dir_for("a.PNG"), "/sdcard/Pictures");
+        assert_eq!(device_dir_for("a.pdf"), "/sdcard/Download");
+        assert_eq!(device_dir_for("noext"), "/sdcard/Download");
+    }
+}
+
 fn adb_executable() -> &'static str {
     if cfg!(windows) {
         "adb.exe"
@@ -494,22 +538,83 @@ impl SimulatorAdapter for AndroidEmulatorAdapter {
     }
 
     async fn get_clipboard(&mut self) -> Result<String, AdapterError> {
-        // TODO: Implement clipboard reading using adb shell
-        Ok(String::new())
+        // `cmd clipboard` is available on Android 13+ (API 33).
+        let out = self
+            .run_adb_command(&["shell", "cmd clipboard get-text"])
+            .map_err(|e| {
+                AdapterError::CommandFailed(format!(
+                    "Reading the clipboard needs Android 13+ ({})",
+                    e
+                ))
+            })?;
+        let text = out.trim_end_matches(['\r', '\n']);
+        Ok(if text == "No primary clip" || text.starts_with("Unknown command") {
+            String::new()
+        } else {
+            text.to_string()
+        })
     }
 
-    async fn set_clipboard(&mut self, _content: &str) -> Result<(), AdapterError> {
-        // TODO: Implement clipboard writing using adb shell
+    async fn set_clipboard(&mut self, content: &str) -> Result<(), AdapterError> {
+        if content.len() > 32 * 1024 {
+            return Err(AdapterError::InvalidParameter(
+                "Clipboard text is limited to 32 KB".into(),
+            ));
+        }
+        let command = format!("cmd clipboard set-text {}", shell_quote(content));
+        let out = self.run_adb_command(&["shell", &command]).map_err(|e| {
+            AdapterError::CommandFailed(format!("Setting the clipboard needs Android 13+ ({})", e))
+        })?;
+        if out.contains("Unknown command") || out.contains("Exception") {
+            return Err(AdapterError::CommandFailed(
+                "Setting the clipboard needs Android 13+".into(),
+            ));
+        }
         Ok(())
     }
 
     async fn transfer_file(
         &mut self,
-        _direction: TransferDirection,
-        _path: &Path,
+        direction: TransferDirection,
+        path: &Path,
     ) -> Result<Vec<u8>, AdapterError> {
-        // TODO: Implement file transfer using adb push/pull
-        Ok(vec![])
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| AdapterError::InvalidParameter("Invalid path".into()))?;
+        match direction {
+            // Upload: `path` is a local file to push onto the device.
+            TransferDirection::Upload => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| AdapterError::InvalidParameter("Invalid file name".into()))?;
+                let dir = device_dir_for(name);
+                let dest = format!("{}/{}", dir, name);
+                self.run_adb_command(&["shell", &format!("mkdir -p {}", shell_quote(dir))])?;
+                self.run_adb_command(&["push", path_str, &dest])?;
+                // Best effort: make it show up in Gallery / Files.
+                let scan = format!(
+                    "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d {}",
+                    shell_quote(&format!("file://{}", dest))
+                );
+                let _ = self.run_adb_command(&["shell", &scan]);
+                Ok(Vec::new())
+            }
+            // Download: `path` is a device path, returned as bytes.
+            TransferDirection::Download => {
+                let local = std::env::temp_dir()
+                    .join(format!("simbridge-pull-{}", uuid_like_suffix()));
+                let local_str = local.to_str().unwrap_or_default().to_string();
+                let result = self
+                    .run_adb_command(&["pull", path_str, &local_str])
+                    .and_then(|_| {
+                        std::fs::read(&local)
+                            .map_err(|e| AdapterError::FileNotFound(e.to_string()))
+                    });
+                let _ = std::fs::remove_file(&local);
+                result
+            }
+        }
     }
 
     async fn restart(&mut self) -> Result<(), AdapterError> {

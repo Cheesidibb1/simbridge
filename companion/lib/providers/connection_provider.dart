@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
+import 'package:uuid/uuid.dart';
 
 import '../models/client_payloads.dart';
 import '../models/server_payloads.dart';
@@ -54,6 +55,17 @@ class ConnectionProvider extends ChangeNotifier with WidgetsBindingObserver {
   final List<SimNotification> notifications = [];
   RecordingStatusPayload? recordingStatus;
   ErrorPayload? lastError;
+
+  /// Latest text read from the simulator's clipboard. [clipboardRevision]
+  /// increments on every reply so the UI can tell a fresh one from a stale one.
+  String? deviceClipboard;
+  int clipboardRevision = 0;
+
+  final Map<String, Completer<void>> _transferWaiters = {};
+
+  /// Largest file the server accepts.
+  static const int maxUploadBytes = 50 * 1024 * 1024;
+  static const int _uploadChunkBytes = 192 * 1024;
 
   bool get isConnected =>
       wsState == WsConnectionState.connected && currentSimulator != null && _authenticated;
@@ -268,8 +280,25 @@ class ConnectionProvider extends ChangeNotifier with WidgetsBindingObserver {
         recordingStatus = RecordingStatusPayload.fromJson(message.payload);
         notifyListeners();
         break;
+      case WsMessageType.clipboardSync:
+        deviceClipboard = message.payload['content'] as String? ?? '';
+        clipboardRevision++;
+        notifyListeners();
+        break;
+      case WsMessageType.fileTransfer:
+        final transferId = message.payload['transfer_id'] as String?;
+        final waiter = transferId == null ? null : _transferWaiters[transferId];
+        if (waiter != null && !waiter.isCompleted) waiter.complete();
+        break;
       case WsMessageType.error:
         lastError = ErrorPayload.fromJson(message.payload);
+        if (lastError!.code == ErrorCode.fileTransferError) {
+          for (final waiter in _transferWaiters.values) {
+            if (!waiter.isCompleted) {
+              waiter.completeError(ApiException(lastError!.message));
+            }
+          }
+        }
         _log.warn('Server error ${lastError!.code.wire}: ${lastError!.message}');
         notifyListeners();
         break;
@@ -359,6 +388,68 @@ class ConnectionProvider extends ChangeNotifier with WidgetsBindingObserver {
         contentType: type,
       ).toJson(),
     ));
+  }
+
+  /// Asks the server for the simulator's clipboard; the answer lands in
+  /// [deviceClipboard] and bumps [clipboardRevision].
+  void requestDeviceClipboard() {
+    final simulatorId = currentSimulator?.id;
+    if (!_authenticated || simulatorId == null) return;
+    _ws?.send(WsMessage.outgoing(
+      type: WsMessageType.clipboardSync,
+      payload: ClipboardSyncPayload(simulatorId: simulatorId, request: true)
+          .toJson(),
+    ));
+  }
+
+  /// Uploads [bytes] to the simulator in acknowledged chunks. Throws
+  /// [ApiException] if the server rejects the file or stops answering.
+  Future<void> uploadFile({
+    required String fileName,
+    required Uint8List bytes,
+    void Function(double progress)? onProgress,
+  }) async {
+    final simulatorId = currentSimulator?.id;
+    if (!_authenticated || simulatorId == null) {
+      throw const ApiException('Not connected to a simulator.');
+    }
+    if (bytes.length > maxUploadBytes) {
+      throw const ApiException('File is larger than the 50 MB limit.');
+    }
+    final transferId = const Uuid().v4();
+    final totalChunks = bytes.isEmpty
+        ? 1
+        : (bytes.length + _uploadChunkBytes - 1) ~/ _uploadChunkBytes;
+    try {
+      for (var i = 0; i < totalChunks; i++) {
+        final start = i * _uploadChunkBytes;
+        final end = (start + _uploadChunkBytes).clamp(0, bytes.length);
+        final waiter = Completer<void>();
+        _transferWaiters[transferId] = waiter;
+        _ws?.send(WsMessage.outgoing(
+          type: WsMessageType.fileTransfer,
+          payload: FileTransferPayload(
+            transferId: transferId,
+            simulatorId: simulatorId,
+            direction: TransferDirection.upload,
+            fileName: fileName,
+            fileSize: bytes.length,
+            chunkData: base64Encode(bytes.sublist(start, end)),
+            chunkIndex: i,
+            totalChunks: totalChunks,
+          ).toJson(),
+        ));
+        // The final reply waits on adb push / simctl, so allow it longer.
+        await waiter.future.timeout(
+          Duration(seconds: i == totalChunks - 1 ? 120 : 30),
+          onTimeout: () =>
+              throw const ApiException('The server stopped responding.'),
+        );
+        onProgress?.call((i + 1) / totalChunks);
+      }
+    } finally {
+      _transferWaiters.remove(transferId);
+    }
   }
 
   void dismissNotification(SimNotification notification) {

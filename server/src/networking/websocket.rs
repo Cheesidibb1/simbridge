@@ -3,6 +3,10 @@
 use crate::adapters::android::{resolve_adb_path, AndroidEmulatorAdapter};
 use crate::adapters::interface::SimulatorAdapter;
 use crate::adapters::ios::IosSimulatorAdapter;
+use crate::networking::transfer::{sanitize_file_name, ChunkOutcome, TransferManager};
+use simbridge_shared::protocol::{
+    ClipboardContentType, ClipboardSyncPayload, FileTransferPayload, TransferDirection,
+};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -81,6 +85,7 @@ async fn handle_socket(socket: WebSocket, state: WebSocketServerState) {
 
     info!("WebSocket client connected");
     let mut authenticated = false;
+    let mut transfers = TransferManager::default();
 
     // Add client to list
     {
@@ -188,6 +193,12 @@ async fn handle_socket(socket: WebSocket, state: WebSocketServerState) {
                                     }
                                     MessageType::GpsUpdate => {
                                         handle_gps_update(&protocol_msg).await
+                                    }
+                                    MessageType::ClipboardSync => {
+                                        handle_clipboard_sync(&protocol_msg).await
+                                    }
+                                    MessageType::FileTransfer => {
+                                        handle_file_transfer(&mut transfers, &protocol_msg).await
                                     }
                                     MessageType::DeviceButton => {
                                         handle_device_button(&protocol_msg).await
@@ -364,6 +375,148 @@ async fn handle_device_button(protocol_msg: &ProtocolMessage) -> ProtocolMessage
         Ok(Ok(())) => ProtocolMessage::new(MessageType::Pong, serde_json::json!({"status": "ok"})),
         Ok(Err(error)) => make_input_error(error.to_string()),
         Err(error) => make_input_error(format!("Device button task failed: {}", error)),
+    }
+}
+
+fn make_error(code: &str, message: String) -> ProtocolMessage {
+    ProtocolMessage::new(
+        MessageType::Error,
+        serde_json::json!({"code": code, "message": message}),
+    )
+}
+
+/// Push client text to the device clipboard, or (when `request` is set) read
+/// the device clipboard and send it back as a `clipboard_sync`.
+async fn handle_clipboard_sync(protocol_msg: &ProtocolMessage) -> ProtocolMessage {
+    let payload =
+        match serde_json::from_value::<ClipboardSyncPayload>(protocol_msg.payload.clone()) {
+            Ok(payload) => payload,
+            Err(error) => return make_error("InvalidRequest", format!("Invalid clipboard: {error}")),
+        };
+    let Some(simulator_id) = payload.simulator_id.clone() else {
+        return make_error("InvalidRequest", "clipboard_sync needs simulator_id".into());
+    };
+    if matches!(payload.content_type, ClipboardContentType::Image) {
+        return make_error(
+            "InvalidRequest",
+            "Image clipboard is not supported; upload the image as a file instead".into(),
+        );
+    }
+    let request = payload.request;
+    let content = payload.content;
+
+    let result = tokio::task::spawn_blocking(move || {
+        futures::executor::block_on(async move {
+            if is_ios_simulator_id(&simulator_id) {
+                let mut adapter = IosSimulatorAdapter::new(simulator_id, String::new());
+                if request {
+                    adapter.get_clipboard().await.map(Some)
+                } else {
+                    adapter.set_clipboard(&content).await.map(|_| None)
+                }
+            } else {
+                let mut adapter = AndroidEmulatorAdapter::new(simulator_id, String::new())
+                    .with_adb_path(resolve_adb_path());
+                if request {
+                    adapter.get_clipboard().await.map(Some)
+                } else {
+                    adapter.set_clipboard(&content).await.map(|_| None)
+                }
+            }
+        })
+    })
+    .await;
+
+    match result {
+        Ok(Ok(Some(text))) => ProtocolMessage::new(
+            MessageType::ClipboardSync,
+            serde_json::json!({
+                "simulator_id": payload.simulator_id,
+                "content": text,
+                "content_type": "text",
+                "request": false,
+            }),
+        ),
+        Ok(Ok(None)) => ProtocolMessage::new(MessageType::Pong, serde_json::json!({"status": "ok"})),
+        Ok(Err(error)) => make_error("InternalError", format!("Clipboard failed: {error}")),
+        Err(error) => make_error("InternalError", format!("Clipboard task failed: {error}")),
+    }
+}
+
+/// Receive one chunk of an upload; once the last chunk lands, hand the file to
+/// the simulator adapter.
+async fn handle_file_transfer(
+    transfers: &mut TransferManager,
+    protocol_msg: &ProtocolMessage,
+) -> ProtocolMessage {
+    let payload = match serde_json::from_value::<FileTransferPayload>(protocol_msg.payload.clone())
+    {
+        Ok(payload) => payload,
+        Err(error) => return make_error("FileTransferError", format!("Invalid transfer: {error}")),
+    };
+    if !matches!(payload.direction, TransferDirection::Upload) {
+        return make_error(
+            "FileTransferError",
+            "Only uploads to the device are supported".into(),
+        );
+    }
+    let transfer_id = payload.transfer_id;
+
+    match transfers.accept_chunk(payload) {
+        Err(message) => make_error("FileTransferError", message),
+        Ok(ChunkOutcome::InProgress { chunk_index }) => ProtocolMessage::new(
+            MessageType::FileTransfer,
+            serde_json::json!({
+                "transfer_id": transfer_id,
+                "status": "progress",
+                "chunk_index": chunk_index,
+            }),
+        ),
+        Ok(ChunkOutcome::Complete {
+            simulator_id,
+            file_name,
+            data,
+        }) => {
+            let name = sanitize_file_name(&file_name);
+            let result = tokio::task::spawn_blocking(move || {
+                // Own directory per transfer so the device sees the real name.
+                let dir = std::env::temp_dir().join(format!("simbridge-upload-{}", transfer_id));
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let path = dir.join(&name);
+                let outcome = std::fs::write(&path, &data)
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| {
+                        futures::executor::block_on(async {
+                            if is_ios_simulator_id(&simulator_id) {
+                                let mut adapter =
+                                    IosSimulatorAdapter::new(simulator_id.clone(), String::new());
+                                adapter.transfer_file(TransferDirection::Upload, &path).await
+                            } else {
+                                let mut adapter =
+                                    AndroidEmulatorAdapter::new(simulator_id.clone(), String::new())
+                                        .with_adb_path(resolve_adb_path());
+                                adapter.transfer_file(TransferDirection::Upload, &path).await
+                            }
+                        })
+                        .map_err(|e| e.to_string())
+                    });
+                let _ = std::fs::remove_dir_all(&dir);
+                outcome.map(|_| name)
+            })
+            .await;
+            match result {
+                Ok(Ok(name)) => ProtocolMessage::new(
+                    MessageType::FileTransfer,
+                    serde_json::json!({
+                        "transfer_id": transfer_id,
+                        "status": "complete",
+                        "file_name": name,
+                    }),
+                ),
+                Ok(Err(message)) => make_error("FileTransferError", message),
+                Err(error) => make_error("FileTransferError", format!("Upload task failed: {error}")),
+            }
+        }
     }
 }
 

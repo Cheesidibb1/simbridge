@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -9,6 +10,7 @@ import 'package:provider/provider.dart';
 import '../models/client_payloads.dart';
 import '../models/server_payloads.dart';
 import '../models/simulator.dart';
+import '../services/api_exception.dart';
 import '../providers/connection_provider.dart';
 import '../services/websocket_service.dart';
 import '../widgets/device_button_bar.dart';
@@ -185,7 +187,15 @@ class _ControlScreenState extends State<ControlScreen> {
                   child: OutlinedButton.icon(
                     onPressed: () => _showSheet(const _ClipboardSheet()),
                     icon: const Icon(Icons.content_paste_rounded),
-                    label: const Text('Clipboard'),
+                    label: const Text('Clip'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () => _showSheet(const _FilesSheet()),
+                    icon: const Icon(Icons.upload_file_rounded),
+                    label: const Text('Files'),
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -284,7 +294,8 @@ class _GpsSheetState extends State<_GpsSheet> {
           Uri.base.host != '127.0.0.1' &&
           Uri.base.host != '::1') {
         throw StateError(
-            'Browser location requires HTTPS. Open this app over HTTPS.');
+          'Safari requires HTTPS for location. A website Allow setting cannot override this; open this app over HTTPS.',
+        );
       }
 
       if (!kIsWeb) {
@@ -309,6 +320,14 @@ class _GpsSheetState extends State<_GpsSheet> {
       if (!mounted) return;
       _latController.text = position.latitude.toStringAsFixed(6);
       _lngController.text = position.longitude.toStringAsFixed(6);
+    } on PermissionDeniedException {
+      if (mounted) {
+        setState(() {
+          _locationError = kIsWeb
+              ? 'Safari denied location. Check iPhone Settings > Privacy & Security > Location Services > Safari Websites. If this page uses a LAN http:// address, switch to HTTPS; site permission cannot override that requirement.'
+              : 'Location permission was denied. Allow location access in this device settings.';
+        });
+      }
     } on TimeoutException {
       if (mounted) {
         setState(
@@ -421,9 +440,22 @@ class _ClipboardSheet extends StatefulWidget {
 
 class _ClipboardSheetState extends State<_ClipboardSheet> {
   final _controller = TextEditingController();
+  ConnectionProvider? _connection;
+  int _awaitedRevision = -1;
+  bool _fetching = false;
+  Timer? _fetchTimeout;
+
+  @override
+  void initState() {
+    super.initState();
+    _connection = context.read<ConnectionProvider>();
+    _connection!.addListener(_onConnectionChanged);
+  }
 
   @override
   void dispose() {
+    _fetchTimeout?.cancel();
+    _connection?.removeListener(_onConnectionChanged);
     _controller.dispose();
     super.dispose();
   }
@@ -431,7 +463,53 @@ class _ClipboardSheetState extends State<_ClipboardSheet> {
   void _send() {
     if (_controller.text.isEmpty) return;
     context.read<ConnectionProvider>().sendClipboard(_controller.text);
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Sent to the simulator clipboard.')),
+    );
     Navigator.of(context).pop();
+  }
+
+  void _fetchFromSimulator() {
+    final connection = context.read<ConnectionProvider>();
+    _awaitedRevision = connection.clipboardRevision;
+    setState(() => _fetching = true);
+    connection.requestDeviceClipboard();
+    _fetchTimeout?.cancel();
+    _fetchTimeout = Timer(const Duration(seconds: 10), () {
+      if (mounted && _fetching) {
+        setState(() => _fetching = false);
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('The simulator did not return its clipboard.'),
+        ));
+      }
+    });
+  }
+
+  Future<void> _onConnectionChanged() async {
+    final connection = _connection;
+    if (!_fetching || connection == null) return;
+    if (connection.clipboardRevision == _awaitedRevision) return;
+    _fetchTimeout?.cancel();
+    final text = connection.deviceClipboard ?? '';
+    // Always show the text: browsers (Safari especially) may refuse to write
+    // the clipboard outside a direct tap, so the user can copy it manually.
+    var copied = false;
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+      copied = text.isNotEmpty;
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      _fetching = false;
+      _controller.text = text;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(text.isEmpty
+          ? 'The simulator clipboard is empty.'
+          : copied
+              ? 'Copied the simulator clipboard to this device.'
+              : 'Touch and hold the text box to copy it.'),
+    ));
   }
 
   Future<void> _pasteFromDevice() async {
@@ -489,11 +567,161 @@ class _ClipboardSheetState extends State<_ClipboardSheet> {
             ),
           ),
           const SizedBox(height: 20),
-          FilledButton.icon(
-            onPressed: _send,
-            icon: const Icon(Icons.send_rounded),
-            label: const Text('Send to simulator'),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: _send,
+                  icon: const Icon(Icons.send_rounded),
+                  label: const Text('To simulator'),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _fetching ? null : _fetchFromSimulator,
+                  icon: _fetching
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.download_rounded),
+                  label: const Text('From simulator'),
+                ),
+              ),
+            ],
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _FilesSheet extends StatefulWidget {
+  const _FilesSheet();
+
+  @override
+  State<_FilesSheet> createState() => _FilesSheetState();
+}
+
+class _FilesSheetState extends State<_FilesSheet> {
+  bool _busy = false;
+  String? _status;
+  double? _progress;
+  bool _isError = false;
+
+  Future<void> _pick(FileType type) async {
+    final connection = context.read<ConnectionProvider>();
+    FilePickerResult? result;
+    try {
+      result = await FilePicker.platform
+          .pickFiles(type: type, allowMultiple: true, withData: true);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _status = 'Could not open the picker: $e';
+          _isError = true;
+        });
+      }
+      return;
+    }
+    if (result == null || result.files.isEmpty || !mounted) return;
+    final files = result.files;
+
+    setState(() {
+      _busy = true;
+      _isError = false;
+    });
+    var sent = 0;
+    try {
+      for (final file in files) {
+        final bytes = file.bytes;
+        if (bytes == null) {
+          throw ApiException('Could not read ${file.name}.');
+        }
+        setState(() {
+          _status = 'Uploading ${file.name} (${sent + 1}/${files.length})';
+          _progress = 0;
+        });
+        await connection.uploadFile(
+          fileName: file.name,
+          bytes: bytes,
+          onProgress: (p) {
+            if (mounted) setState(() => _progress = p);
+          },
+        );
+        sent++;
+      }
+      if (mounted) {
+        setState(() {
+          _status = sent == 1 ? 'Sent ${files.first.name}.' : 'Sent $sent files.';
+          _progress = null;
+        });
+      }
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() {
+          _status = e.message;
+          _isError = true;
+          _progress = null;
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isIos = context.select<ConnectionProvider, bool>(
+        (c) => c.currentSimulator?.platform == SimulatorPlatform.ios);
+    return Padding(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text('Send files to simulator',
+              style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Text(
+            isIos
+                ? 'Photos, videos and contacts (.vcf) are added to the iOS Simulator. Up to 50 MB each.'
+                : 'Images go to Pictures, videos to Movies, everything else to Download. Up to 50 MB each.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: _busy ? null : () => _pick(FileType.media),
+                  icon: const Icon(Icons.photo_library_outlined),
+                  label: const Text('Photos'),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _busy ? null : () => _pick(FileType.any),
+                  icon: const Icon(Icons.folder_open_rounded),
+                  label: const Text('Files'),
+                ),
+              ),
+            ],
+          ),
+          if (_progress != null) ...[
+            const SizedBox(height: 16),
+            LinearProgressIndicator(value: _progress),
+          ],
+          if (_status != null) ...[
+            const SizedBox(height: 12),
+            Text(
+              _status!,
+              style: TextStyle(
+                  color: _isError ? Theme.of(context).colorScheme.error : null),
+            ),
+          ],
         ],
       ),
     );

@@ -386,16 +386,22 @@ class ClipboardSyncPayload {
   final String content;
   final ClipboardContentType contentType;
 
+  /// When true, asks the server for the simulator's clipboard instead of
+  /// setting it; the reply is a `clipboard_sync` carrying the text.
+  final bool request;
+
   const ClipboardSyncPayload({
     required this.simulatorId,
-    required this.content,
+    this.content = '',
     this.contentType = ClipboardContentType.text,
+    this.request = false,
   });
 
   Map<String, dynamic> toJson() => {
         'simulator_id': simulatorId,
         'content': content,
         'content_type': contentType.toWire(),
+        if (request) 'request': true,
       };
 }
 

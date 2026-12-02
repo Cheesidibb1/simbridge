@@ -251,8 +251,13 @@ pub enum DeviceButton {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipboardSyncPayload {
     pub simulator_id: Option<String>,
+    #[serde(default)]
     pub content: String,
     pub content_type: ClipboardContentType,
+    /// When true the client is asking for the device clipboard instead of
+    /// pushing one; the server replies with a `clipboard_sync` carrying it.
+    #[serde(default)]
+    pub request: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

@@ -96,5 +96,12 @@ void main() {
           ClipboardSyncPayload(simulatorId: 'sim-1', content: 'hello');
       expect(payload.toJson()['content_type'], 'text');
     });
+
+    test('request flag is only sent when set', () {
+      const push = ClipboardSyncPayload(simulatorId: 'sim-1', content: 'x');
+      const pull = ClipboardSyncPayload(simulatorId: 'sim-1', request: true);
+      expect(push.toJson().containsKey('request'), isFalse);
+      expect(pull.toJson()['request'], isTrue);
+    });
   });
 }

@@ -3,6 +3,7 @@
 pub mod core;
 pub mod networking {
     pub mod rest;
+    pub mod transfer;
     pub mod websocket;
 }
 pub mod adapters;
